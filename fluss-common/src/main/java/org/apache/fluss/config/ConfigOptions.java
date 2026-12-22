@@ -2780,6 +2780,17 @@ public class ConfigOptions {
                     .withDescription(
                             "The number of threads that the server uses to schedule snapshot kv data for all the replicas in the server.");
 
+    @Internal
+    public static final ConfigOption<Integer> KV_DEDUP_MULTI_GET_PARALLELISM =
+            key("kv.dedup.multi-get.parallelism")
+                    .intType()
+                    .defaultValue(0)
+                    .withDescription(
+                            "Experimental deduplicating log lookup mode: 0 uses individual gets, "
+                                    + "1 uses a single MultiGet, 2-4 allow concurrent reads inside "
+                                    + "one bucket write lock. Each TabletServer shares at most "
+                                    + "parallelism minus one additional workers across buckets.");
+
     public static final ConfigOption<Integer> KV_FLUSH_THREAD_NUM =
             key("kv.flush.thread-num")
                     .intType()

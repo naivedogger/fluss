@@ -79,6 +79,29 @@ TableDescriptor descriptor = TableDescriptor.builder()
         .build();
 ```
 
+### Experimental server-side lookup settings
+
+Use the following settings on each TabletServer in an isolated test cluster:
+
+```yaml
+kv.rocksdb.use-bloom-filter: true
+kv.rocksdb.bloom-filter.bits-per-key: 14.0
+kv.dedup.multi-get.parallelism: 2
+```
+
+The Bloom setting applies to new SSTs for **all** KV tables. Restart the servers
+and populate fresh tables for each filter setting. Existing files retain their
+original filters until they are rewritten.
+
+The lookup setting applies only to deduplicating log appends. Set it to `0`
+(default) for individual Gets, `1` for a serial MultiGet or `2`–`4` for parallel
+reads. Only keys missing from the prewrite buffer need a database lookup.
+Each request processes up to 4,096 records at a time. A parallel read needs at
+least 128 candidate keys per part. One part runs on the request thread and
+at most `parallelism - 1` additional workers are shared by the entire server.
+The request thread handles overflow without queuing behind other buckets.
+The bucket write lock stays held through all reads and the ordered WAL append.
+
 ### Compatibility & Limitations
 
 - Deduplication requires `ARROW` log format and a cluster that supports deduplicating tables. Readers require `FETCH_LOG` v2.

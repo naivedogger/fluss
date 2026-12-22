@@ -30,6 +30,8 @@ import org.apache.fluss.utils.concurrent.ShutdownableThread;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -47,6 +49,7 @@ public class KvFlushScheduler implements AutoCloseable {
     private static final String FLUSH_THREAD_NAME_PREFIX = FLUSH_THREAD_POOL_NAME + "-thread-";
 
     private final ThreadPoolExecutor flushExecutor;
+    @Nullable private final KvDedupLookup dedupLookup;
     private final Timer retryTimer;
     private final ShutdownableThread retryReaper;
 
@@ -54,18 +57,26 @@ public class KvFlushScheduler implements AutoCloseable {
 
     @VisibleForTesting
     KvFlushScheduler() {
+        this.dedupLookup = null;
         this.flushExecutor = null;
         this.retryTimer = null;
         this.retryReaper = null;
     }
 
     public KvFlushScheduler(Configuration conf) {
+        int parallelism = conf.get(ConfigOptions.KV_DEDUP_MULTI_GET_PARALLELISM);
+        this.dedupLookup = parallelism == 0 ? null : new KvDedupLookup(parallelism);
         int flushThreads = Math.max(1, conf.get(ConfigOptions.KV_FLUSH_THREAD_NUM));
         this.flushExecutor = newExecutor(flushThreads, FLUSH_THREAD_POOL_NAME);
         this.retryTimer = new DefaultTimer("kv-flush-retry");
         this.retryReaper = new FlushRetryReaper();
         this.retryReaper.start();
         LOG.info("Created KV flush scheduler with {} flush threads.", flushThreads);
+    }
+
+    @Nullable
+    KvDedupLookup dedupLookup() {
+        return dedupLookup;
     }
 
     public void enqueue(KvTablet tablet) {
@@ -111,6 +122,9 @@ public class KvFlushScheduler implements AutoCloseable {
             return;
         }
         closed = true;
+        if (dedupLookup != null) {
+            dedupLookup.close();
+        }
         if (flushExecutor != null) {
             if (isFlushExecutorThread()) {
                 flushExecutor.shutdown();

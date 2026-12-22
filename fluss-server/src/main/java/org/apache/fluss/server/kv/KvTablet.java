@@ -323,6 +323,7 @@ public final class KvTablet {
                                 schemaGetter,
                                 kvValueLayout,
                                 clock,
+                                kvFlushScheduler.dedupLookup(),
                                 arrowBufferAllocator)
                         : null;
         this.rocksDBStatistics = rocksDBStatistics;

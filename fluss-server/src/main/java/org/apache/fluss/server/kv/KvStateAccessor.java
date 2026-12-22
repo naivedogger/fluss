@@ -33,6 +33,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -180,8 +181,13 @@ public final class KvStateAccessor {
         preWriteBuffer.truncateTo(logOffset, reason);
     }
 
+    // Workers must not touch the non-thread-safe prewrite buffer or re-enter the tablet lock.
+    List<byte[]> multiGetDedupKeys(List<byte[]> keys) throws IOException {
+        return rocksDBKv.multiGet(keys);
+    }
+
     /** Looks up the prewrite buffer, distinguishing missing keys from pending deletes. */
-    private KvStateLookupResult lookupPreWriteBuffer(Key key) {
+    KvStateLookupResult lookupPreWriteBuffer(Key key) {
         KvPreWriteBuffer.Value preWriteValue = preWriteBuffer.get(key);
         if (preWriteValue == null) {
             return KvStateLookupResult.notFound();

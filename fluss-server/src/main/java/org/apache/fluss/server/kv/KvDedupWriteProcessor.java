@@ -49,7 +49,9 @@ import org.apache.fluss.utils.clock.Clock;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Objects;
 
 /** Stages deduplication keys at their original Arrow WAL offsets under the tablet write lock. */
@@ -61,6 +63,7 @@ final class KvDedupWriteProcessor implements AutoCloseable {
     private final SchemaGetter schemaGetter;
     private final KvValueLayout kvValueLayout;
     private final Clock clock;
+    @Nullable private final KvDedupLookup lookup;
     private final BufferAllocator arrowBufferAllocator;
 
     private int schemaId = -1;
@@ -76,12 +79,14 @@ final class KvDedupWriteProcessor implements AutoCloseable {
             SchemaGetter schemaGetter,
             KvValueLayout kvValueLayout,
             Clock clock,
+            @Nullable KvDedupLookup lookup,
             BufferAllocator arrowBufferAllocator) {
         this.tableBucket = tableBucket;
         this.logTablet = logTablet;
         this.schemaGetter = schemaGetter;
         this.kvValueLayout = kvValueLayout;
         this.clock = clock;
+        this.lookup = lookup;
         this.arrowBufferAllocator = arrowBufferAllocator;
     }
 
@@ -161,6 +166,10 @@ final class KvDedupWriteProcessor implements AutoCloseable {
         KvPreWriteBuffer.Value marker =
                 KvPreWriteBuffer.Value.of(encodePresenceMarker(kvValueLayout, commitTimestamp));
         int recordCount = batch.getRecordCount();
+        List<KvPreWriteBuffer.Key> pending =
+                lookup == null
+                        ? null
+                        : new ArrayList<>(Math.min(recordCount, KvDedupLookup.MAX_BATCH));
         byte[] changeTypes = null;
         int retained = 0;
         try {
@@ -187,7 +196,26 @@ final class KvDedupWriteProcessor implements AutoCloseable {
                         throw new InvalidTableException(
                                 "ProduceLog row does not match its bucket.");
                     }
-                    if (stateAccessor.containsKey(key)) {
+                    if (lookup != null) {
+                        pending.add(key);
+                        if (pending.size() < KvDedupLookup.MAX_BATCH && rows.hasNext()) {
+                            continue;
+                        }
+                        boolean[] skip = lookup.duplicates(stateAccessor, pending);
+                        // Stage in WAL order. Later chunks of this batch see these markers in
+                        // the prewrite buffer and rollback still covers the original batch.
+                        int first = index + 1 - pending.size();
+                        for (int j = 0; j < pending.size(); j++) {
+                            if (skip[j]) {
+                                changeTypes = markSkipped(changeTypes, recordCount, first + j);
+                            } else {
+                                stateAccessor.insert(
+                                        pending.get(j), marker, startOffset + first + j);
+                                retained++;
+                            }
+                        }
+                        pending.clear();
+                    } else if (stateAccessor.containsKey(key)) {
                         changeTypes = markSkipped(changeTypes, recordCount, index);
                     } else {
                         stateAccessor.insert(key, marker, startOffset + index);
