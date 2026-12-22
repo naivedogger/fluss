@@ -85,7 +85,8 @@ For a new test cluster, configure every TabletServer before creating the table:
 
 ```yaml
 kv.dedup.time-slices: 6
-kv.dedup.bloom-budget: 64mb
+kv.rocksdb.use-bloom-filter: true
+kv.rocksdb.bloom-filter.bits-per-key: 14.0
 ```
 
 The default slice count is `0` (disabled). Values from 2 to 24 divide the deduplication
@@ -96,20 +97,20 @@ The key can still suppress retries after its individual TTL. Cleanup runs on sub
 appends, so idle buckets can retain files longer.
 
 Each window uses a RocksDB column family. Compactions stay within a window.
-After a window closes, a background worker scans its keys to build a Bloom filter.
-Negative results skip that window; positive results and windows without a complete
-filter use exact lookups. The budget limits filter bit arrays per bucket, **not**
-total RocksDB or JVM memory. Set it to zero to test the sliced layout without filters.
-Allow roughly four bits per distinct key across the frozen windows for the target
-15% false positive rate per window. For example, 500 million keys spread evenly
-across six frozen windows need about 239 MiB per bucket. A smaller budget increases
-exact lookups; the filters may provide little benefit if saturated.
-Narrower windows reduce excess retention but increase lookup fan-out and file handles.
+After a window closes, a background worker flushes and compacts its files to the
+bottom level, then disables automatic compactions for that window. Late flushes
+can schedule a new pass. Queries continue to use RocksDB's native filters and
+exact key lookups throughout compaction. More windows increase the number of
+lookups per new key. Sealing rewrites data and can compete with foreground I/O.
+
+The two RocksDB settings above apply to **all KV tables on the server**, including
+active windows. The 14-bit setting is an experiment, not a new default. Changing
+the setting affects filters in newly generated SSTs, not existing files.
 
 The layout changes the native RocksDB checkpoint. Existing default-family markers
 remain readable and use their original TTL cleanup. Restore sliced checkpoints only
 with slice-aware servers and slicing enabled. Do not roll back to a default-only
-reader or mix server configurations. Filters are rebuilt after recovery.
+reader or mix server configurations. Native filters are restored with their SSTs.
 
 ### Compatibility & Limitations
 

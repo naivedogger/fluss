@@ -724,7 +724,7 @@ public final class KvTablet {
                                             ConfigOptions.KV_BACKPRESSURE_L0_SLOWDOWN_TRIGGER));
             if (dedupTtl.isPresent()) {
                 rocksDBKvBuilder.configureDedupSlices(
-                        dedupTtl.get(), configuration, clock, scheduler::buildBloom);
+                        dedupTtl.get(), configuration, clock, scheduler::compactSlice);
             }
             if (compactionFilterFactory != null) {
                 rocksDBKvBuilder.setCompactionFilterFactory(compactionFilterFactory);

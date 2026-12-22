@@ -101,14 +101,7 @@ public class RocksDBKvBuilder {
             Duration ttl, Configuration config, Clock clock, Executor executor) {
         int count = config.get(ConfigOptions.KV_DEDUP_TIME_SLICES);
         if (count != 0) {
-            slices =
-                    new DedupSlices(
-                            ttl.toMillis(),
-                            count,
-                            config.get(ConfigOptions.KV_DEDUP_BLOOM_BUDGET).getBytes(),
-                            clock,
-                            executor,
-                            columnFamilyOptions);
+            slices = new DedupSlices(ttl.toMillis(), count, clock, executor, columnFamilyOptions);
             optionsContainer.registerCloseableResource(slices);
         }
     }

@@ -21,8 +21,6 @@ import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.rocksdb.RocksDBOperationUtils;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.server.utils.ResourceGuard;
-import org.apache.fluss.shaded.guava32.com.google.common.hash.BloomFilter;
-import org.apache.fluss.shaded.guava32.com.google.common.hash.Funnels;
 import org.apache.fluss.utils.ArrayUtils;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.Clock;
@@ -30,17 +28,18 @@ import org.apache.fluss.utils.clock.Clock;
 import io.github.fluss_contrib.rocksdb.ColumnFamilyDescriptor;
 import io.github.fluss_contrib.rocksdb.ColumnFamilyHandle;
 import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
+import io.github.fluss_contrib.rocksdb.CompactRangeOptions;
 import io.github.fluss_contrib.rocksdb.CompactionStyle;
 import io.github.fluss_contrib.rocksdb.DBOptions;
+import io.github.fluss_contrib.rocksdb.FlushOptions;
+import io.github.fluss_contrib.rocksdb.LevelMetaData;
+import io.github.fluss_contrib.rocksdb.MutableColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.Options;
-import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksDB;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
-import javax.annotation.Nullable;
 
 import java.io.File;
 import java.io.IOException;
@@ -57,7 +56,7 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
  * A column family per commit-time window of a deduplicating log. The exclusive window end is part
  * of the CF name, so native checkpoints alone carry the directory of live windows. Reads and batch
  * staging are serialized by the tablet write lock (or single-threaded replay). The monitor protects
- * CF lifetimes against metric sampling and asynchronous filter builds.
+ * CF lifetimes against metric sampling and asynchronous compaction.
  */
 final class DedupSlices implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(DedupSlices.class);
@@ -65,8 +64,6 @@ final class DedupSlices implements AutoCloseable {
 
     private final long ttl;
     private final long width;
-    private final int maxFilters;
-    private final long filterBytes;
     private final Clock clock;
     private final Executor executor;
     private final ColumnFamilyOptions options;
@@ -77,19 +74,11 @@ final class DedupSlices implements AutoCloseable {
     private boolean legacy;
     private volatile long nextCheck = Long.MIN_VALUE;
 
-    DedupSlices(
-            long ttl,
-            int count,
-            long budget,
-            Clock clock,
-            Executor executor,
-            ColumnFamilyOptions template) {
+    DedupSlices(long ttl, int count, Clock clock, Executor executor, ColumnFamilyOptions template) {
         checkArgument(count >= 2 && count <= 24, "kv.dedup.time-slices must be between 2 and 24");
         checkArgument(ttl > 0, "Time slices require a positive deduplication TTL");
         this.ttl = ttl;
         this.width = 1 + (ttl - 1) / count;
-        this.maxFilters = count;
-        this.filterBytes = budget / count;
         this.clock = clock;
         this.executor = executor;
         // Copy before the legacy CF receives its per-key TTL filter. Share native cache and
@@ -151,7 +140,7 @@ final class DedupSlices implements AutoCloseable {
     }
 
     // Called while constructing a native WriteBatch, including during WAL recovery. A
-    // delayed flush into a previously sealed slice must invalidate even an in-flight build.
+    // delayed flush into a sealed slice needs another pass after the write lands.
     ColumnFamilyHandle destination(byte[] marker) throws RocksDBException {
         long ts = KvValueLayout.TAGGED.readValueTag(MemorySegment.wrap(marker));
         long end = ts - ts % width;
@@ -160,7 +149,10 @@ final class DedupSlices implements AutoCloseable {
             Slice s = slices.get(i);
             if (s.end == end) {
                 if (s.frozen) {
-                    invalidate(s);
+                    synchronized (this) {
+                        s.frozen = false;
+                        nextCheck = Long.MIN_VALUE;
+                    }
                 }
                 return s.handle;
             }
@@ -180,19 +172,10 @@ final class DedupSlices implements AutoCloseable {
         return s.handle;
     }
 
-    private synchronized void invalidate(Slice s) {
-        s.frozen = false;
-        s.filter = null;
-        s.cancelled = true;
-        nextCheck = Long.MIN_VALUE;
-    }
-
     boolean contains(byte[] key) throws RocksDBException {
         for (int i = 0; i < slices.size(); i++) {
             Slice s = slices.get(i);
-            BloomFilter<byte[]> filter = s.filter;
-            if ((filter == null || filter.mightContain(key))
-                    && db.get(s.handle, key, ArrayUtils.EMPTY_BYTE_ARRAY) != RocksDB.NOT_FOUND) {
+            if (db.get(s.handle, key, ArrayUtils.EMPTY_BYTE_ARRAY) != RocksDB.NOT_FOUND) {
                 return true;
             }
         }
@@ -209,19 +192,13 @@ final class DedupSlices implements AutoCloseable {
 
     private synchronized void rotate(long now) throws RocksDBException {
         nextCheck = Long.MAX_VALUE;
-        int reserved = 0;
-        for (Slice s : slices) {
-            if (s.building || s.filter != null) {
-                reserved++;
-            }
-        }
         for (int i = slices.size() - 1; i >= 0; i--) {
             Slice s = slices.get(i);
             if (now >= ttl && s.end <= now - ttl) {
                 // A queued task checks cancellation under this monitor before using the handle.
-                // An active iterator first releases its native references; retry on the next batch.
+                // Wait for an active native call to finish before destroying its handle.
                 s.cancelled = true;
-                if (s.scanning) {
+                if (s.compacting) {
                     nextCheck = Long.MIN_VALUE;
                     continue;
                 }
@@ -238,60 +215,65 @@ final class DedupSlices implements AutoCloseable {
             if (s.end <= Long.MAX_VALUE - ttl) {
                 nextCheck = Math.min(nextCheck, s.end + ttl);
             }
-            if (!s.frozen && !s.building && filterBytes >= 8 && reserved < maxFilters) {
+            if (!s.frozen && !s.pending) {
                 s.frozen = true;
-                s.building = true;
-                s.cancelled = false;
-                reserved++;
+                s.pending = true;
                 try {
-                    executor.execute(() -> build(s));
+                    executor.execute(() -> seal(s));
                 } catch (RejectedExecutionException rejected) {
-                    s.building = false;
-                    reserved--;
-                    LOG.debug("Bloom worker unavailable, using exact lookups", rejected);
+                    s.pending = false;
+                    s.frozen = false;
+                    // Avoid retrying on every append while a server is recovering many buckets.
+                    nextCheck = Math.min(nextCheck, now + 30000L);
+                    LOG.debug("Deferring deduplication slice compaction", rejected);
                 }
             }
         }
     }
 
-    private void build(Slice s) {
-        BloomFilter<byte[]> built = null;
+    private void seal(Slice s) {
         try (ResourceGuard.Lease ignored = guard.acquireResource()) {
             synchronized (this) {
-                if (s.cancelled) {
+                if (s.cancelled || !s.frozen) {
                     return;
                 }
-                s.scanning = true;
+                s.compacting = true;
             }
-            long estimate = db.getLongProperty(s.handle, "rocksdb.estimate-num-keys");
-            // At a target FPP of 15%, Guava uses just under four bits per key. Round
-            // down to whole words. An underestimate only increases exact lookups.
-            long keys = Math.min(Math.max(1, estimate), filterBytes / 8 * 16);
-            BloomFilter<byte[]> filter = BloomFilter.create(Funnels.byteArrayFunnel(), keys, 0.15);
-            try (ReadOptions read = new ReadOptions().setFillCache(false);
-                    RocksIterator it = db.newIterator(s.handle, read)) {
-                for (it.seekToFirst(); it.isValid(); it.next()) {
-                    if (s.cancelled || guard.isClosed() || Thread.currentThread().isInterrupted()) {
-                        return;
+            // Native flush and compaction keep the same CF visible to readers and checkpoints.
+            // No key is copied through Java and no additional filter needs to be recovered.
+            try (FlushOptions flush = new FlushOptions().setWaitForFlush(true)) {
+                db.flush(flush, s.handle);
+            }
+            int bottom = options.numLevels() - 1;
+            for (LevelMetaData level : db.getColumnFamilyMetaData(s.handle).levels()) {
+                if (level.level() != bottom && !level.files().isEmpty()) {
+                    try (CompactRangeOptions range =
+                            new CompactRangeOptions()
+                                    .setExclusiveManualCompaction(false)
+                                    .setChangeLevel(true)
+                                    .setTargetLevel(bottom)
+                                    .setBottommostLevelCompaction(
+                                            CompactRangeOptions.BottommostLevelCompaction.kSkip)) {
+                        db.compactRange(s.handle, null, null, range);
                     }
-                    filter.put(it.key());
+                    break;
                 }
-                it.status();
             }
-            built = filter;
+            db.setOptions(
+                    s.handle,
+                    MutableColumnFamilyOptions.builder().setDisableAutoCompactions(true).build());
         } catch (IOException | RocksDBException | RuntimeException failure) {
             if (!guard.isClosed()) {
                 LOG.warn(
-                        "Cannot index deduplication slice {}, using exact lookups", s.end, failure);
+                        "Failed to compact deduplication slice {}; continuing with native lookups",
+                        s.end,
+                        failure);
             }
         } finally {
             synchronized (this) {
-                if (!s.cancelled) {
-                    s.filter = built;
-                }
-                s.building = false;
-                s.scanning = false;
-                if (s.cancelled) {
+                s.pending = false;
+                s.compacting = false;
+                if (s.cancelled || !s.frozen) {
                     nextCheck = Long.MIN_VALUE;
                 }
             }
@@ -313,7 +295,6 @@ final class DedupSlices implements AutoCloseable {
     public synchronized void close() {
         for (Slice s : slices) {
             s.cancelled = true;
-            s.filter = null;
             IOUtils.closeQuietly(s.handle);
         }
         slices.clear();
@@ -323,10 +304,9 @@ final class DedupSlices implements AutoCloseable {
     private static final class Slice {
         private final long end;
         private final ColumnFamilyHandle handle;
-        private volatile @Nullable BloomFilter<byte[]> filter;
-        private volatile boolean cancelled;
-        private boolean building;
-        private boolean scanning;
+        private boolean cancelled;
+        private boolean pending;
+        private boolean compacting;
         private boolean frozen;
 
         private Slice(long end, ColumnFamilyHandle handle) {

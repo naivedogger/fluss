@@ -19,7 +19,6 @@ package org.apache.fluss.server.kv.rocksdb;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.metrics.SimpleCounter;
 import org.apache.fluss.metrics.util.TestHistogram;
 import org.apache.fluss.row.encode.KvValueLayout;
@@ -27,7 +26,7 @@ import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.utils.clock.ManualClock;
 
 import io.github.fluss_contrib.rocksdb.Checkpoint;
-import io.github.fluss_contrib.rocksdb.TickerType;
+import io.github.fluss_contrib.rocksdb.LiveFileMetaData;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -44,20 +43,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Checks the sliced marker path including native RocksDB checkpoints. */
 class DedupSlicesTest {
     @TempDir Path dir;
-    private final Queue<Runnable> builds = new ArrayDeque<>();
-    private boolean rejectBuilds;
+    private final Queue<Runnable> compactions = new ArrayDeque<>();
+    private boolean rejectCompactions;
     private final ManualClock clock = new ManualClock(1000L);
     private final byte[] first = {1};
     private final byte[] second = {2};
 
     @Test
-    void testFrozenFilterAndLateFlush() throws Exception {
+    void testSealedSliceAndLateFlush() throws Exception {
         try (RocksDBKv kv = open(dir, 2)) {
             put(kv, first, 1100);
             clock.advanceTime(500, TimeUnit.MILLISECONDS);
             kv.prepareDedupAppend();
             assertThat(kv.containsKey(first)).isTrue();
-            builds.remove().run();
+            compactions.remove().run();
             assertThat(kv.containsKey(first)).isTrue();
             assertThat(kv.containsKey(second)).isFalse();
 
@@ -65,7 +64,13 @@ class DedupSlicesTest {
             put(kv, second, 1499);
             assertThat(kv.containsKey(second)).isTrue();
             kv.prepareDedupAppend();
-            builds.remove().run();
+            compactions.remove().run();
+            // Both the original write and the late flush must land outside L0 in the same level.
+            assertThat(kv.getDb().getLiveFilesMetaData())
+                    .extracting(LiveFileMetaData::level)
+                    .isNotEmpty()
+                    .doesNotContain(0)
+                    .containsOnly(kv.getDb().numberLevels() - 1);
             assertThat(kv.containsKey(second)).isTrue();
             clock.advanceTime(999, TimeUnit.MILLISECONDS);
             kv.prepareDedupAppend();
@@ -78,41 +83,8 @@ class DedupSlicesTest {
     }
 
     @Test
-    void testFrozenFilterAvoidsNativeLookups() throws Exception {
-        try (RocksDBKv kv = open(dir, 2)) {
-            put(kv, first, 1100);
-            clock.advanceTime(500, TimeUnit.MILLISECONDS);
-            kv.prepareDedupAppend();
-            builds.remove().run();
-            long before = kv.getStatistics().getTickerCount(TickerType.NUMBER_KEYS_READ);
-            for (int i = 2; i <= 101; i++) {
-                assertThat(kv.containsKey(new byte[] {(byte) i})).isFalse();
-            }
-            long after = kv.getStatistics().getTickerCount(TickerType.NUMBER_KEYS_READ);
-            assertThat(after - before).isLessThan(100L);
-            assertThat(kv.containsKey(first)).isTrue();
-            assertThat(kv.getStatistics().getTickerCount(TickerType.NUMBER_KEYS_READ))
-                    .isGreaterThan(after);
-        }
-    }
-
-    @Test
-    void testSliceWithoutBloomStillExpiresAsAUnit() throws Exception {
-        try (RocksDBKv kv = open(dir, 2, false)) {
-            put(kv, first, 1000);
-            clock.advanceTime(600, TimeUnit.MILLISECONDS);
-            kv.prepareDedupAppend();
-            assertThat(builds).isEmpty();
-            assertThat(kv.containsKey(first)).isTrue();
-            clock.advanceTime(900, TimeUnit.MILLISECONDS);
-            kv.prepareDedupAppend();
-            assertThat(kv.containsKey(first)).isFalse();
-        }
-    }
-
-    @Test
-    void testRejectedScanFallsBackToExactLookup() throws Exception {
-        rejectBuilds = true;
+    void testRejectedCompactionFallsBackToExactLookup() throws Exception {
+        rejectCompactions = true;
         try (RocksDBKv kv = open(dir, 2)) {
             put(kv, first, 1000);
             clock.advanceTime(500, TimeUnit.MILLISECONDS);
@@ -124,7 +96,7 @@ class DedupSlicesTest {
     }
 
     @Test
-    void testRetireWhileScanQueued() throws Exception {
+    void testRetireWhileCompactionQueued() throws Exception {
         try (RocksDBKv kv = open(dir, 2)) {
             put(kv, first, 1000);
             clock.advanceTime(500, TimeUnit.MILLISECONDS);
@@ -132,7 +104,7 @@ class DedupSlicesTest {
             clock.advanceTime(1000, TimeUnit.MILLISECONDS);
             kv.prepareDedupAppend();
             assertThat(kv.containsKey(first)).isFalse();
-            builds.remove().run();
+            compactions.remove().run();
             put(kv, first, 2500);
             assertThat(kv.containsKey(first)).isTrue();
         }
@@ -167,19 +139,19 @@ class DedupSlicesTest {
                 checkpoint.createCheckpoint(restored.resolve("db").toString());
             }
         }
-        // A queued scan must not touch the old native handle after the leader closes.
-        builds.remove().run();
+        // A queued compaction must not touch the old native handle after the leader closes.
+        compactions.remove().run();
         try (RocksDBKv kv = open(restored, 2)) {
             kv.prepareDedupAppend();
             assertThat(kv.containsKey(first)).isTrue();
             assertThat(kv.containsKey(second)).isTrue();
-            builds.remove().run();
+            compactions.remove().run();
             clock.advanceTime(900, TimeUnit.MILLISECONDS);
             kv.prepareDedupAppend();
             assertThat(kv.containsKey(first)).isFalse();
             assertThat(kv.containsKey(second)).isTrue();
             put(kv, first, 2500);
-            builds.remove().run();
+            compactions.remove().run();
             clock.advanceTime(500, TimeUnit.MILLISECONDS);
             kv.prepareDedupAppend();
             assertThat(kv.containsKey(first)).isTrue();
@@ -200,14 +172,8 @@ class DedupSlicesTest {
     }
 
     private RocksDBKv open(Path path, int count) throws Exception {
-        return open(path, count, true);
-    }
-
-    private RocksDBKv open(Path path, int count, boolean bloom) throws Exception {
         Configuration config = new Configuration();
-        if (!bloom) {
-            config.set(ConfigOptions.KV_DEDUP_BLOOM_BUDGET, MemorySize.ZERO);
-        }
+        config.set(ConfigOptions.KV_BLOOM_FILTER_BITS_PER_KEY, 14.0);
         config.setInt(ConfigOptions.KV_DEDUP_TIME_SLICES, count);
         RocksDBResourceContainer resources =
                 new RocksDBResourceContainer(
@@ -219,10 +185,10 @@ class DedupSlicesTest {
                 config,
                 clock,
                 task -> {
-                    if (rejectBuilds) {
+                    if (rejectCompactions) {
                         throw new RejectedExecutionException();
                     }
-                    builds.add(task);
+                    compactions.add(task);
                 });
         return builder.build();
     }
