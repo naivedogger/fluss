@@ -61,6 +61,7 @@ final class KvDedupWriteProcessor implements AutoCloseable {
     private final SchemaGetter schemaGetter;
     private final KvValueLayout kvValueLayout;
     private final Clock clock;
+    private final boolean sliced;
     private final BufferAllocator arrowBufferAllocator;
 
     private int schemaId = -1;
@@ -76,12 +77,14 @@ final class KvDedupWriteProcessor implements AutoCloseable {
             SchemaGetter schemaGetter,
             KvValueLayout kvValueLayout,
             Clock clock,
+            boolean sliced,
             BufferAllocator arrowBufferAllocator) {
         this.tableBucket = tableBucket;
         this.logTablet = logTablet;
         this.schemaGetter = schemaGetter;
         this.kvValueLayout = kvValueLayout;
         this.clock = clock;
+        this.sliced = sliced;
         this.arrowBufferAllocator = arrowBufferAllocator;
     }
 
@@ -202,6 +205,11 @@ final class KvDedupWriteProcessor implements AutoCloseable {
             if (appendInfo.duplicated()) {
                 stateAccessor.truncateTo(startOffset, TruncateReason.DUPLICATED);
             } else {
+                // One marker is shared by the batch under kvLock. Use the final WAL timestamp
+                // for routing: staging and log append can straddle a slice boundary.
+                if (sliced && retained > 0) {
+                    kvValueLayout.writeValueTag(marker.get(), appendInfo.maxTimestamp());
+                }
                 tableMetrics.recordDedupBatch(recordCount, recordCount - retained);
             }
             return appendInfo;

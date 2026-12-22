@@ -18,11 +18,14 @@
 package org.apache.fluss.server.kv.rocksdb;
 
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.rocksdb.RocksDBHandle;
 import org.apache.fluss.server.exception.KvBuildingException;
 import org.apache.fluss.server.utils.ResourceGuard;
 import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.IOUtils;
+import org.apache.fluss.utils.clock.Clock;
 
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilter;
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilterFactory;
@@ -33,9 +36,15 @@ import io.github.fluss_contrib.rocksdb.RocksDB;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.File;
 import java.io.IOException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Executor;
 import java.util.function.Supplier;
 
 /* This file is based on source code of Apache Flink Project (https://flink.apache.org/), licensed by the Apache
@@ -69,6 +78,8 @@ public class RocksDBKvBuilder {
      */
     private int flussL0SlowdownTrigger = Integer.MAX_VALUE;
 
+    @Nullable private DedupSlices slices;
+
     /** The number of (re)tries for loading the RocksDB JNI library. */
     private static final int ROCKSDB_LIB_LOADING_ATTEMPTS = 3;
 
@@ -83,6 +94,23 @@ public class RocksDBKvBuilder {
         this.optionsContainer = rocksDBResourceContainer;
         this.instanceBasePath = instanceBasePath;
         this.instanceRocksDBPath = getInstanceRocksDBPath(instanceBasePath);
+    }
+
+    /** Configures time-sliced deduplication before attaching the legacy CF's TTL filter. */
+    public void configureDedupSlices(
+            Duration ttl, Configuration config, Clock clock, Executor executor) {
+        int count = config.get(ConfigOptions.KV_DEDUP_TIME_SLICES);
+        if (count != 0) {
+            slices =
+                    new DedupSlices(
+                            ttl.toMillis(),
+                            count,
+                            config.get(ConfigOptions.KV_DEDUP_BLOOM_BUDGET).getBytes(),
+                            clock,
+                            executor,
+                            columnFamilyOptions);
+            optionsContainer.registerCloseableResource(slices);
+        }
     }
 
     /**
@@ -125,14 +153,26 @@ public class RocksDBKvBuilder {
         try {
             ensureRocksDBIsLoaded(System.getProperty("java.io.tmpdir"));
             prepareDirectories();
-            rocksDBHandle =
-                    new RocksDBHandle(
-                            instanceRocksDBPath,
-                            optionsContainer.getDbOptions(),
-                            columnFamilyOptions);
-            rocksDBHandle.openDB();
-            db = rocksDBHandle.getDb();
-            defaultColumnFamilyHandle = rocksDBHandle.getDefaultColumnFamilyHandle();
+            if (slices != null) {
+                List<ColumnFamilyHandle> handles = new ArrayList<>();
+                db =
+                        slices.open(
+                                instanceRocksDBPath,
+                                optionsContainer.getDbOptions(),
+                                columnFamilyOptions,
+                                handles,
+                                rocksDBResourceGuard);
+                defaultColumnFamilyHandle = handles.get(0);
+            } else {
+                rocksDBHandle =
+                        new RocksDBHandle(
+                                instanceRocksDBPath,
+                                optionsContainer.getDbOptions(),
+                                columnFamilyOptions);
+                rocksDBHandle.openDB();
+                db = rocksDBHandle.getDb();
+                defaultColumnFamilyHandle = rocksDBHandle.getDefaultColumnFamilyHandle();
+            }
         } catch (Throwable t) {
             IOUtils.closeQuietly(defaultColumnFamilyHandle);
             IOUtils.closeQuietly(db);
@@ -147,17 +187,20 @@ public class RocksDBKvBuilder {
             throw new KvBuildingException(errMsg, t);
         }
         LOG.info("Finished building RocksDB kv at {}.", instanceBasePath);
-        return new RocksDBKv(
-                optionsContainer,
-                db,
-                rocksDBResourceGuard,
-                defaultColumnFamilyHandle,
-                optionsContainer.getStatistics(),
-                columnFamilyOptions.level0SlowdownWritesTrigger(),
-                columnFamilyOptions.level0StopWritesTrigger(),
-                columnFamilyOptions.maxWriteBufferNumber(),
-                columnFamilyOptions.writeBufferSize(),
-                flussL0SlowdownTrigger);
+        RocksDBKv kv =
+                new RocksDBKv(
+                        optionsContainer,
+                        db,
+                        rocksDBResourceGuard,
+                        defaultColumnFamilyHandle,
+                        optionsContainer.getStatistics(),
+                        columnFamilyOptions.level0SlowdownWritesTrigger(),
+                        columnFamilyOptions.level0StopWritesTrigger(),
+                        columnFamilyOptions.maxWriteBufferNumber(),
+                        columnFamilyOptions.writeBufferSize(),
+                        flussL0SlowdownTrigger);
+        kv.setDedupSlices(slices);
+        return kv;
     }
 
     void prepareDirectories() throws IOException {

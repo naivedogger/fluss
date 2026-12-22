@@ -133,6 +133,38 @@ public class RocksDBKv implements AutoCloseable {
 
     // mark whether this kv is already closed and prevent duplicate closing
     private volatile boolean closed = false;
+    @Nullable private DedupSlices slices;
+
+    void setDedupSlices(@Nullable DedupSlices slices) {
+        this.slices = slices;
+    }
+
+    /** Includes live time slices in the column-family metrics of a deduplicating bucket. */
+    public RocksDBStatistics createStatistics(@Nullable Cache cache) {
+        return new RocksDBStatistics(
+                db,
+                getStatistics(),
+                rocksDBResourceGuard,
+                defaultColumnFamilyHandle,
+                cache,
+                slices);
+    }
+
+    /** Whether deduplication markers are routed by their WAL timestamp. */
+    public boolean hasDedupSlices() {
+        return slices != null;
+    }
+
+    /** Retires old windows before the next deduplication batch, under the tablet lock. */
+    public void prepareDedupAppend() throws IOException {
+        if (slices != null) {
+            try {
+                slices.beforeAppend();
+            } catch (RocksDBException e) {
+                throw new IOException("Failed to rotate deduplication state", e);
+            }
+        }
+    }
 
     public RocksDBKv(
             RocksDBResourceContainer optionsContainer,
@@ -180,7 +212,8 @@ public class RocksDBKv implements AutoCloseable {
 
     public RocksDBWriteBatchWrapper newWriteBatch(
             long writeBatchSize, Counter flushCount, Histogram flushLatencyHistogram) {
-        return new RocksDBWriteBatchWrapper(db, writeBatchSize, flushCount, flushLatencyHistogram);
+        return new RocksDBWriteBatchWrapper(db, writeBatchSize, flushCount, flushLatencyHistogram)
+                .withSlices(slices);
     }
 
     /**
@@ -192,13 +225,14 @@ public class RocksDBKv implements AutoCloseable {
     public RocksDBWriteBatchWrapper newNoSlowdownWriteBatch(
             long writeBatchSize, Counter flushCount, Histogram flushLatencyHistogram) {
         return new RocksDBWriteBatchWrapper(
-                db,
-                writeBatchSize,
-                flushCount,
-                flushLatencyHistogram,
-                true,
-                false,
-                this::recordWriteRejected);
+                        db,
+                        writeBatchSize,
+                        flushCount,
+                        flushLatencyHistogram,
+                        true,
+                        false,
+                        this::recordWriteRejected)
+                .withSlices(slices);
     }
 
     public @Nullable byte[] get(byte[] key) throws IOException {
@@ -212,6 +246,9 @@ public class RocksDBKv implements AutoCloseable {
     /** Checks for an exact match without copying the value into Java memory. */
     public boolean containsKey(byte[] key) throws IOException {
         try {
+            if (slices != null) {
+                return slices.contains(key);
+            }
             // Get returns the full value length even when the destination is empty.
             return db.get(key, ArrayUtils.EMPTY_BYTE_ARRAY) != RocksDB.NOT_FOUND;
         } catch (RocksDBException e) {
@@ -513,7 +550,7 @@ public class RocksDBKv implements AutoCloseable {
                 // RocksDB's native memory management requires that *all* CFs (including default)
                 // are closed before the DB is closed. See:
                 // https://github.com/facebook/rocksdb/wiki/RocksJava-Basics#opening-a-database-with-column-families
-                // Start with default CF ...
+                IOUtils.closeQuietly(slices);
                 List<ColumnFamilyOptions> columnFamilyOptions = new ArrayList<>();
                 RocksDBOperationUtils.addColumnFamilyOptionsToCloseLater(
                         columnFamilyOptions, defaultColumnFamilyHandle);
@@ -641,7 +678,10 @@ public class RocksDBKv implements AutoCloseable {
             if (value == null || value.isEmpty()) {
                 return 0L;
             }
-            return Long.parseLong(value);
+            long base = Long.parseLong(value);
+            return slices == null
+                    ? base
+                    : slices.property(propertyName, base, NUM_FILES_AT_LEVEL0.equals(propertyName));
         } catch (IOException ignored) {
             // RocksDB is already closed or being closed.
             return 0L;

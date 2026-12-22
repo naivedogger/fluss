@@ -47,6 +47,8 @@ public class KvFlushScheduler implements AutoCloseable {
     private static final String FLUSH_THREAD_NAME_PREFIX = FLUSH_THREAD_POOL_NAME + "-thread-";
 
     private final ThreadPoolExecutor flushExecutor;
+    // Never queue full-slice scans ahead of flushes needed to relieve write pressure.
+    private final ThreadPoolExecutor bloomExecutor;
     private final Timer retryTimer;
     private final ShutdownableThread retryReaper;
 
@@ -55,17 +57,25 @@ public class KvFlushScheduler implements AutoCloseable {
     @VisibleForTesting
     KvFlushScheduler() {
         this.flushExecutor = null;
+        this.bloomExecutor = null;
         this.retryTimer = null;
         this.retryReaper = null;
     }
 
     public KvFlushScheduler(Configuration conf) {
         int flushThreads = Math.max(1, conf.get(ConfigOptions.KV_FLUSH_THREAD_NUM));
-        this.flushExecutor = newExecutor(flushThreads, FLUSH_THREAD_POOL_NAME);
+        this.flushExecutor = newExecutor(flushThreads, FLUSH_THREAD_POOL_NAME, Integer.MAX_VALUE);
+        // Many buckets can rotate together. Reject excess scans rather than retaining closed
+        // tablets in the queue or running a full scan on the append thread.
+        this.bloomExecutor = newExecutor(1, "kv-dedup-bloom", 256);
         this.retryTimer = new DefaultTimer("kv-flush-retry");
         this.retryReaper = new FlushRetryReaper();
         this.retryReaper.start();
         LOG.info("Created KV flush scheduler with {} flush threads.", flushThreads);
+    }
+
+    void buildBloom(Runnable task) {
+        bloomExecutor.execute(task);
     }
 
     public void enqueue(KvTablet tablet) {
@@ -111,6 +121,9 @@ public class KvFlushScheduler implements AutoCloseable {
             return;
         }
         closed = true;
+        if (bloomExecutor != null) {
+            bloomExecutor.shutdownNow();
+        }
         if (flushExecutor != null) {
             if (isFlushExecutorThread()) {
                 flushExecutor.shutdown();
@@ -142,13 +155,13 @@ public class KvFlushScheduler implements AutoCloseable {
         return Thread.currentThread().getName().startsWith(FLUSH_THREAD_NAME_PREFIX);
     }
 
-    private static ThreadPoolExecutor newExecutor(int threads, String threadName) {
+    private static ThreadPoolExecutor newExecutor(int threads, String threadName, int queueSize) {
         return new ThreadPoolExecutor(
                 threads,
                 threads,
                 0L,
                 TimeUnit.MILLISECONDS,
-                new LinkedBlockingQueue<>(),
+                new LinkedBlockingQueue<>(queueSize),
                 new ExecutorThreadFactory(threadName));
     }
 

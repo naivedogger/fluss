@@ -26,7 +26,6 @@ import io.github.fluss_contrib.rocksdb.HistogramType;
 import io.github.fluss_contrib.rocksdb.MemoryUsageType;
 import io.github.fluss_contrib.rocksdb.MemoryUtil;
 import io.github.fluss_contrib.rocksdb.RocksDB;
-import io.github.fluss_contrib.rocksdb.RocksDBException;
 import io.github.fluss_contrib.rocksdb.Statistics;
 import io.github.fluss_contrib.rocksdb.TickerType;
 import org.slf4j.Logger;
@@ -59,6 +58,7 @@ public class RocksDBStatistics implements AutoCloseable {
     @Nullable private final Statistics statistics;
     private final ResourceGuard resourceGuard;
     private final ColumnFamilyHandle defaultColumnFamilyHandle;
+    @Nullable private final DedupSlices slices;
     @Nullable private final Cache blockCache;
 
     public RocksDBStatistics(
@@ -67,6 +67,17 @@ public class RocksDBStatistics implements AutoCloseable {
             ResourceGuard resourceGuard,
             ColumnFamilyHandle defaultColumnFamilyHandle,
             @Nullable Cache blockCache) {
+        this(db, statistics, resourceGuard, defaultColumnFamilyHandle, blockCache, null);
+    }
+
+    RocksDBStatistics(
+            RocksDB db,
+            @Nullable Statistics statistics,
+            ResourceGuard resourceGuard,
+            ColumnFamilyHandle defaultColumnFamilyHandle,
+            @Nullable Cache blockCache,
+            @Nullable DedupSlices slices) {
+        this.slices = slices;
         this.db = db;
         this.statistics = statistics;
         this.resourceGuard = resourceGuard;
@@ -185,7 +196,7 @@ public class RocksDBStatistics implements AutoCloseable {
      * @return number of L0 files, or 0 if not available
      */
     public long getNumFilesAtLevel0() {
-        return getPropertyValue(defaultColumnFamilyHandle, "rocksdb.num-files-at-level0");
+        return getPropertyValue("rocksdb.num-files-at-level0");
     }
 
     /**
@@ -404,57 +415,18 @@ public class RocksDBStatistics implements AutoCloseable {
      */
     private long getPropertyValue(String propertyName) {
         try (ResourceGuard.Lease lease = resourceGuard.acquireResource()) {
-            String value = db.getProperty(propertyName);
-            if (value != null && !value.isEmpty()) {
-                return Long.parseLong(value);
-            }
-        } catch (RocksDBException e) {
-            LOG.debug(
-                    "Failed to get property {} from RocksDB (possibly closed or unavailable)",
-                    propertyName,
-                    e);
-        } catch (NumberFormatException e) {
-            LOG.debug("Failed to parse property {} value as long", propertyName, e);
+            String value =
+                    defaultColumnFamilyHandle == null
+                            ? db.getProperty(propertyName)
+                            : db.getProperty(defaultColumnFamilyHandle, propertyName);
+            long base = value == null || value.isEmpty() ? 0L : Long.parseLong(value);
+            // The hottest CF gates writes. Pending metrics are flags, not counts.
+            return slices == null ? base : slices.property(propertyName, base, true);
         } catch (Exception e) {
-            // ResourceGuard may throw exception if RocksDB is closed
             LOG.debug(
                     "Failed to access RocksDB for property {} (possibly closed)", propertyName, e);
+            return 0L;
         }
-        return 0L;
-    }
-
-    /**
-     * Get property value from RocksDB for a specific column family with resource guard protection.
-     *
-     * <p>Some RocksDB properties are column family specific and must be accessed through the column
-     * family handle.
-     *
-     * @param columnFamilyHandle the column family handle
-     * @param propertyName the property name to query
-     * @return the property value as long, or 0 if not available or RocksDB is closed
-     */
-    private long getPropertyValue(ColumnFamilyHandle columnFamilyHandle, String propertyName) {
-        try (ResourceGuard.Lease lease = resourceGuard.acquireResource()) {
-            if (columnFamilyHandle == null) {
-                return 0L;
-            }
-            String value = db.getProperty(columnFamilyHandle, propertyName);
-            if (value != null && !value.isEmpty()) {
-                return Long.parseLong(value);
-            }
-        } catch (RocksDBException e) {
-            LOG.debug(
-                    "Failed to get property {} from RocksDB column family (possibly closed or unavailable)",
-                    propertyName,
-                    e);
-        } catch (NumberFormatException e) {
-            LOG.debug("Failed to parse property {} value as long", propertyName, e);
-        } catch (Exception e) {
-            // ResourceGuard may throw exception if RocksDB is closed
-            LOG.debug(
-                    "Failed to access RocksDB for property {} (possibly closed)", propertyName, e);
-        }
-        return 0L;
     }
 
     @Override

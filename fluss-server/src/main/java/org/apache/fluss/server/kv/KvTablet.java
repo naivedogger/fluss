@@ -323,6 +323,7 @@ public final class KvTablet {
                                 schemaGetter,
                                 kvValueLayout,
                                 clock,
+                                rocksDBKv.hasDedupSlices(),
                                 arrowBufferAllocator)
                         : null;
         this.rocksDBStatistics = rocksDBStatistics;
@@ -591,19 +592,17 @@ public final class KvTablet {
                         statisticsRegistry,
                         tableBucket.getTableId(),
                         compactionFilterFactory,
-                        prefixLayout);
+                        prefixLayout,
+                        tableConfig.hasDedupKeys() ? tableConfig.getDedupTTL() : Optional.empty(),
+                        clock,
+                        kvFlushScheduler);
 
         // Create RocksDB statistics accessor (will be registered to TableMetricGroup by Replica)
         // Pass ResourceGuard to ensure thread-safe access during concurrent close operations
         // Pass ColumnFamilyHandle for column family specific properties like num-files-at-level0
         // Pass Cache for accurate block cache memory tracking
         RocksDBStatistics rocksDBStatistics =
-                new RocksDBStatistics(
-                        kv.getDb(),
-                        kv.getStatistics(),
-                        kv.getResourceGuard(),
-                        kv.getDefaultColumnFamilyHandle(),
-                        sharedBlockCache == null ? kv.getBlockCache() : null);
+                kv.createStatistics(sharedBlockCache == null ? kv.getBlockCache() : null);
 
         return new KvTablet(
                 tablePath,
@@ -695,7 +694,10 @@ public final class KvTablet {
             @Nullable
                     AbstractCompactionFilterFactory<? extends AbstractCompactionFilter<?>>
                             compactionFilterFactory,
-            @Nullable PrefixLayout prefixLayout)
+            @Nullable PrefixLayout prefixLayout,
+            Optional<Duration> dedupTtl,
+            Clock clock,
+            KvFlushScheduler scheduler)
             throws IOException {
         @Nullable RocksDBResourceContainer rocksDBResourceContainer = null;
         boolean resourcesOwnedByBuilder = false;
@@ -720,6 +722,10 @@ public final class KvTablet {
                             .setFlussL0SlowdownTrigger(
                                     configuration.get(
                                             ConfigOptions.KV_BACKPRESSURE_L0_SLOWDOWN_TRIGGER));
+            if (dedupTtl.isPresent()) {
+                rocksDBKvBuilder.configureDedupSlices(
+                        dedupTtl.get(), configuration, clock, scheduler::buildBloom);
+            }
             if (compactionFilterFactory != null) {
                 rocksDBKvBuilder.setCompactionFilterFactory(compactionFilterFactory);
             }
@@ -1003,6 +1009,7 @@ public final class KvTablet {
                 kvLock,
                 () -> {
                     checkTabletOpen();
+                    rocksDBKv.prepareDedupAppend();
                     LogAppendInfo appendInfo =
                             dedupWriteProcessor.append(
                                     records,

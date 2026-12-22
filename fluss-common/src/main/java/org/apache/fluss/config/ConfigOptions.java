@@ -3196,6 +3196,30 @@ public class ConfigOptions {
                                     + "'kv.recover.remote-log.prefetch-num'.");
 
     // ------------------------------------------------------------------------
+    //  Experimental deduplication state layout
+    // ------------------------------------------------------------------------
+
+    @Internal
+    public static final ConfigOption<Integer> KV_DEDUP_TIME_SLICES =
+            key("kv.dedup.time-slices")
+                    .intType()
+                    .defaultValue(0)
+                    .withDescription(
+                            "Number of time slices per deduplication TTL (2-24, 0 disables). "
+                                    + "Only applies to deduplicating log tables with a TTL. Each slice "
+                                    + "uses a separate RocksDB column family. All tablet servers must "
+                                    + "support this layout before enabling it.");
+
+    @Internal
+    public static final ConfigOption<MemorySize> KV_DEDUP_BLOOM_BUDGET =
+            key("kv.dedup.bloom-budget")
+                    .memoryType()
+                    .defaultValue(MemorySize.parse("64mb"))
+                    .withDescription(
+                            "Per-bucket heap budget for optional frozen-slice Bloom bit arrays. "
+                                    + "Zero disables the filters without disabling time slices.");
+
+    // ------------------------------------------------------------------------
     //  ConfigOptions for KV backpressure
     // ------------------------------------------------------------------------
 

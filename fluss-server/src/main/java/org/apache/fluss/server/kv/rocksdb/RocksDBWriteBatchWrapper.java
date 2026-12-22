@@ -34,6 +34,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nonnegative;
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.io.IOException;
@@ -89,6 +90,12 @@ public class RocksDBWriteBatchWrapper implements KvBatchWriter {
     private final Runnable backpressureRejectionCallback;
 
     private boolean flushFailed;
+    @Nullable private DedupSlices slices;
+
+    RocksDBWriteBatchWrapper withSlices(@Nullable DedupSlices slices) {
+        this.slices = slices;
+        return this;
+    }
 
     public RocksDBWriteBatchWrapper(
             @Nonnull RocksDB rocksDB,
@@ -130,7 +137,11 @@ public class RocksDBWriteBatchWrapper implements KvBatchWriter {
 
     public void put(@Nonnull byte[] key, @Nonnull byte[] value) throws IOException {
         try {
-            batch.put(key, value);
+            if (slices == null) {
+                batch.put(key, value);
+            } else {
+                batch.put(slices.destination(value), key, value);
+            }
             flushIfNeeded();
         } catch (RocksDBException e) {
             // Mark the batch as failed so close() does not flush the residual batch of an

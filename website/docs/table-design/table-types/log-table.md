@@ -57,7 +57,7 @@ state grows with the number of distinct keys. Dropping the table or partition
 removes that scope's keys.
 
 Set `'table.dedup.ttl' = '24 h'` to limit key retention. The TTL starts
-when the first record is accepted; duplicates do not refresh it. Cleanup uses
+when the first record is accepted; duplicates do not refresh it. By default cleanup uses
 the same best-effort RocksDB compaction mechanism as primary-key row TTL.
 An expired key can remain present until compaction removes it, after which a
 new record with that key is accepted. Key expiration does not delete accepted
@@ -78,6 +78,38 @@ TableDescriptor descriptor = TableDescriptor.builder()
         .property(ConfigOptions.TABLE_DEDUP_TTL, Duration.ofHours(24))
         .build();
 ```
+
+### Experimental time-sliced deduplication
+
+For a new test cluster, configure every TabletServer before creating the table:
+
+```yaml
+kv.dedup.time-slices: 6
+kv.dedup.bloom-budget: 64mb
+```
+
+The default slice count is `0` (disabled). Values from 2 to 24 divide the deduplication
+TTL into equal windows, rounded up to milliseconds. Only deduplicating log tables with
+a TTL use this layout. With a 24-hour TTL and six slices, records accepted between
+08:00 and 12:00 UTC are eligible for removal together at 12:00 UTC the next day.
+The key can still suppress retries after its individual TTL. Cleanup runs on subsequent
+appends, so idle buckets can retain files longer.
+
+Each window uses a RocksDB column family. Compactions stay within a window.
+After a window closes, a background worker scans its keys to build a Bloom filter.
+Negative results skip that window; positive results and windows without a complete
+filter use exact lookups. The budget limits filter bit arrays per bucket, **not**
+total RocksDB or JVM memory. Set it to zero to test the sliced layout without filters.
+Allow roughly four bits per distinct key across the frozen windows for the target
+15% false positive rate per window. For example, 500 million keys spread evenly
+across six frozen windows need about 239 MiB per bucket. A smaller budget increases
+exact lookups; the filters may provide little benefit if saturated.
+Narrower windows reduce excess retention but increase lookup fan-out and file handles.
+
+The layout changes the native RocksDB checkpoint. Existing default-family markers
+remain readable and use their original TTL cleanup. Restore sliced checkpoints only
+with slice-aware servers and slicing enabled. Do not roll back to a default-only
+reader or mix server configurations. Filters are rebuilt after recovery.
 
 ### Compatibility & Limitations
 
